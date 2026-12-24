@@ -207,6 +207,10 @@ class UserViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return models.User.objects.filter(pk=self.request.user.pk)
 
+    def perform_destroy(self, instance):
+        # Not instance.delete(): expenses and splits protect the user row.
+        instance.delete_account()
+
     def get_throttles(self):
         if self.action in ("check_username", "check_email"):
             self.throttle_scope = "check-username"

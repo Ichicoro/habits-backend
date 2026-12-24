@@ -1347,3 +1347,261 @@ class ProfilePictureTests(APITestCase):
         self.assertFalse(bogus_user.profile_picture)
         self.assertFalse(gone_user.profile_picture)
         self.assertEqual(default_storage.listdir("profile_pictures")[1], [self.stored().name.split("/")[1]])
+
+
+class ExpenseSplitIntegrityTests(APITestCase):
+    """Splits must always cover their expense exactly, or board balances stop
+    summing to zero. This broke in production when edits were cut off halfway
+    between deleting an expense's splits and recreating them."""
+
+    def setUp(self):
+        self.users = [
+            User.objects.create_user(username=f"member{i}", email=f"member{i}@example.com", password="pw123456789")
+            for i in range(4)
+        ]
+        self.board = Board.objects.create(name="Flat", created_by=self.users[0])
+        for user in self.users:
+            BoardUser.objects.create(board=self.board, user=user)
+        self.client.force_authenticate(user=self.users[0])
+
+    def payload(self, amount, payer, people, split_type="equal", **extra):
+        return {
+            "amount": amount,
+            "description": "Dinner",
+            "category_id": None,
+            "date": "2026-11-26",
+            "split_type": split_type,
+            "payer_id": str(payer.id),
+            "splits": [{"user": str(u.id)} for u in people],
+            **extra,
+        }
+
+    def create(self, *args, **kwargs):
+        url = reverse("board-expenses-list", kwargs={"board_pk": str(self.board.id)})
+        response = self.client.post(url, self.payload(*args, **kwargs), format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+        return response.json()["id"]
+
+    def put(self, expense_id, *args, **kwargs):
+        # The app edits through the top-level route, not the nested one.
+        return self.client.put(f"/api/expenses/{expense_id}/", self.payload(*args, **kwargs), format="json")
+
+    def splits(self, expense_id):
+        return dict(ExpenseSplit.objects.filter(expense_id=expense_id).values_list("user__username", "share_amount"))
+
+    def test_balances_sum_to_zero(self):
+        a, b, c, d = self.users
+        self.create("11.60", a, self.users)
+        self.create("35.10", b, [a, b, c])
+        self.create("10.00", c, [a, d])
+        edited = self.create("36.00", d, self.users)
+        self.assertEqual(self.put(edited, "37.33", d, [b, c, d]).status_code, status.HTTP_200_OK)
+        percentage = {
+            "splits": [
+                {"user": str(a.id), "percentage": "33.33"},
+                {"user": str(b.id), "percentage": "33.33"},
+                {"user": str(c.id), "percentage": "33.34"},
+            ]
+        }
+        self.create("284.20", a, [], split_type="percentage", **percentage)
+
+        url = reverse("board-expenses-stats", kwargs={"board_pk": str(self.board.id)})
+        stats = self.client.get(url).json()
+        self.assertEqual(sum(Decimal(str(row["balance"])) for row in stats["balances"]), Decimal("0"))
+        self.assertEqual(
+            sum(Decimal(str(row["total"])) for row in stats["by_user"]), Decimal(str(stats["total"]))
+        )
+
+    def test_failed_edit_keeps_existing_splits(self):
+        """The edit deletes every split before validating the new ones, so a
+        rejected edit must roll the delete back too."""
+        expense_id = self.create("11.60", self.users[0], self.users)
+        before = self.splits(expense_id)
+
+        a = self.users[0]
+        response = self.put(expense_id, "11.60", a, [a, a])  # duplicate member
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.splits(expense_id), before)
+        self.assertEqual(sum(before.values()), Decimal("11.60"))
+
+    def patch(self, expense_id, data):
+        return self.client.patch(f"/api/expenses/{expense_id}/", data, format="json")
+
+    def test_patching_amount_rebuilds_equal_splits(self):
+        a, b, c, d = self.users
+        expense_id = self.create("30.00", a, [a, b, c])
+        self.assertEqual(self.patch(expense_id, {"amount": "45.00"}).status_code, status.HTTP_200_OK)
+        # Same three people, new shares; d stays out.
+        self.assertEqual(
+            self.splits(expense_id),
+            {"member0": Decimal("15.00"), "member1": Decimal("15.00"), "member2": Decimal("15.00")},
+        )
+
+    def test_patching_amount_keeps_percentages(self):
+        a, b, _, _ = self.users
+        splits = {"splits": [{"user": str(a.id), "percentage": "25"}, {"user": str(b.id), "percentage": "75"}]}
+        expense_id = self.create("100.00", a, [], split_type="percentage", **splits)
+        self.assertEqual(self.patch(expense_id, {"amount": "200.00"}).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.splits(expense_id), {"member0": Decimal("50.00"), "member1": Decimal("150.00")})
+
+    def test_patching_amount_of_amount_split_needs_splits(self):
+        a, b, _, _ = self.users
+        splits = {"splits": [{"user": str(a.id), "share_amount": "4.00"}, {"user": str(b.id), "share_amount": "6.00"}]}
+        expense_id = self.create("10.00", a, [], split_type="amount", **splits)
+        response = self.patch(expense_id, {"amount": "20.00"})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        # Rolled back: amount and shares as they were.
+        self.assertEqual(Expense.objects.get(pk=expense_id).amount, Decimal("10.00"))
+        self.assertEqual(self.splits(expense_id), {"member0": Decimal("4.00"), "member1": Decimal("6.00")})
+
+    def test_patching_split_type_to_equal_keeps_people(self):
+        a, b, _, _ = self.users
+        splits = {"splits": [{"user": str(a.id), "share_amount": "4.00"}, {"user": str(b.id), "share_amount": "6.00"}]}
+        expense_id = self.create("10.00", a, [], split_type="amount", **splits)
+        self.assertEqual(self.patch(expense_id, {"split_type": "equal"}).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.splits(expense_id), {"member0": Decimal("5.00"), "member1": Decimal("5.00")})
+
+    def test_patching_description_leaves_splits_alone(self):
+        a, b, _, _ = self.users
+        splits = {"splits": [{"user": str(a.id), "share_amount": "4.00"}, {"user": str(b.id), "share_amount": "6.00"}]}
+        expense_id = self.create("10.00", a, [], split_type="amount", **splits)
+        self.assertEqual(self.patch(expense_id, {"description": "Renamed"}).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.splits(expense_id), {"member0": Decimal("4.00"), "member1": Decimal("6.00")})
+
+    def test_deleting_a_payer_is_refused(self):
+        """Even when they aren't in the split themselves."""
+        from django.db.models import ProtectedError
+
+        a, b, c, _ = self.users
+        self.create("12.00", b, [a, c])
+        with self.assertRaises(ProtectedError):
+            b.delete()
+
+    def test_deleting_a_user_with_splits_is_refused(self):
+        """Cascading would delete their shares and leave other members'
+        expenses short."""
+        from django.db.models import ProtectedError
+
+        self.create("12.00", self.users[0], self.users)
+        with self.assertRaises(ProtectedError):
+            self.users[1].delete()
+
+
+class ExpenseBroadcastTests(TransactionTestCase):
+    """Real commits, because the point is what reaches on_commit."""
+
+    def setUp(self):
+        self.users = [
+            User.objects.create_user(username=f"bc{i}", email=f"bc{i}@example.com", password="pw123456789")
+            for i in range(4)
+        ]
+        self.board = Board.objects.create(name="Flat", created_by=self.users[0])
+        for user in self.users:
+            BoardUser.objects.create(board=self.board, user=user)
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.users[0])
+
+    def test_edit_broadcasts_once(self):
+        """An edit saves the expense and deletes and recreates every split.
+        Each of those used to send its own broadcast, inline, which with Redis
+        down meant seconds per row."""
+        payload = {
+            "amount": "11.60",
+            "description": "Dinner",
+            "split_type": "equal",
+            "payer_id": str(self.users[0].id),
+            "splits": [{"user": str(u.id)} for u in self.users],
+        }
+        url = reverse("board-expenses-list", kwargs={"board_pk": str(self.board.id)})
+        expense_id = self.client.post(url, payload, format="json").json()["id"]
+
+        with mock.patch("habits.realtime.broadcast_board_changed") as broadcast:
+            response = self.client.put(f"/api/expenses/{expense_id}/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        broadcast.assert_called_once_with(self.board.id, "expense")
+
+
+class DeleteAccountTests(APITestCase):
+    """Expenses and splits PROTECT their users, so deleting an account that took
+    part in expenses anonymises it instead of failing."""
+
+    def setUp(self):
+        self.alice = User.objects.create_user(
+            username="alice", email="alice@example.com", password="pw123456789", first_name="Alice"
+        )
+        self.bob = User.objects.create_user(username="bob", email="bob@example.com", password="pw123456789")
+        self.board = Board.objects.create(name="Flat", created_by=self.alice)
+        for user in (self.alice, self.bob):
+            BoardUser.objects.create(board=self.board, user=user)
+
+    def delete_account(self, user):
+        self.client.force_authenticate(user=user)
+        response = self.client.delete(f"/api/users/{user.id}/")
+        self.client.force_authenticate(user=None)
+        return response
+
+    def add_expense(self):
+        self.client.force_authenticate(user=self.alice)
+        url = reverse("board-expenses-list", kwargs={"board_pk": str(self.board.id)})
+        response = self.client.post(
+            url,
+            {"amount": "10.00", "description": "Pizza", "split_type": "equal", "payer_id": str(self.alice.id)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.client.force_authenticate(user=None)
+
+    def test_user_without_expenses_is_deleted(self):
+        self.assertEqual(self.delete_account(self.alice).status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(User.objects.filter(pk=self.alice.pk).exists())
+
+    def test_user_with_expenses_is_anonymised(self):
+        self.add_expense()
+        Token.objects.create(user=self.alice)
+        PushToken.objects.create(user=self.alice, token="ExponentPushToken[alice]")
+
+        self.assertEqual(self.delete_account(self.alice).status_code, status.HTTP_204_NO_CONTENT)
+
+        alice = User.objects.get(pk=self.alice.pk)
+        self.assertEqual(alice.username, f"deleted-{alice.id.hex}")
+        self.assertEqual((alice.email, alice.first_name, alice.last_name), ("", "", ""))
+        self.assertFalse(alice.is_active)
+        self.assertFalse(alice.has_usable_password())
+        self.assertFalse(Token.objects.filter(user=alice).exists())
+        self.assertFalse(PushToken.objects.filter(user=alice).exists())
+        self.assertFalse(BoardUser.objects.filter(user=alice).exists())
+
+        # Bob's view of the board is unchanged: the expense is still there and
+        # the balances still add up.
+        self.client.force_authenticate(user=self.bob)
+        url = reverse("board-expenses-stats", kwargs={"board_pk": str(self.board.id)})
+        stats = self.client.get(url).json()
+        self.assertEqual(Decimal(str(stats["total"])), Decimal("10.00"))
+        self.assertEqual(sum(Decimal(str(row["balance"])) for row in stats["balances"]), Decimal("0"))
+
+        # And the old credentials no longer work.
+        self.client.force_authenticate(user=None)
+        response = self.client.post(
+            "/api/auth/login/", {"username": "alice", "password": "pw123456789"}, format="json"
+        )
+        self.assertNotEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_admin_delete_anonymises(self):
+        # Called directly rather than through the admin's delete page: the test
+        # client copies every rendered template context, which Django 5.1 can't
+        # do on Python 3.14.
+        from django.contrib import admin as django_admin
+        from django.test import RequestFactory
+        from habits.admin import UserModelAdmin
+
+        self.add_expense()
+        request = RequestFactory().post("/")
+        request.user = User.objects.create_superuser(username="root", email="root@example.com", password="pw123456789")
+        model_admin = UserModelAdmin(User, django_admin.site)
+
+        *_, protected = model_admin.get_deleted_objects([self.alice], request)
+        self.assertEqual(protected, [], "the admin must not refuse to delete a user with expenses")
+        carol = User.objects.create_user(username="carol", email="carol@example.com", password="pw123456789")
+        model_admin.delete_queryset(request, User.objects.filter(pk__in=[self.alice.pk, carol.pk]))
+        self.assertFalse(User.objects.get(pk=self.alice.pk).is_active)  # in an expense: anonymised
+        self.assertFalse(User.objects.filter(pk=carol.pk).exists())  # never was: deleted

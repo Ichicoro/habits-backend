@@ -31,7 +31,24 @@ from habits import images, models, realtime
 
 
 def _nudge(board_id, kind):
-    transaction.on_commit(lambda: realtime.broadcast_board_changed(board_id, kind))
+    # One write fires many signals - an expense edit saves the expense and
+    # deletes and recreates every split - but clients only need to hear
+    # "expense changed" once. So queue at most one broadcast per board and kind
+    # per transaction. Inside a transaction the pending callbacks are on the
+    # connection, and Django drops them on rollback, so nothing goes stale.
+    # Outside one on_commit runs immediately and there is nothing to merge.
+    key = (board_id, kind)
+    connection = transaction.get_connection()
+    if connection.in_atomic_block and any(
+        getattr(entry[1], "nudge_key", None) == key for entry in connection.run_on_commit
+    ):
+        return
+
+    def send():
+        realtime.broadcast_board_changed(board_id, kind)
+
+    send.nudge_key = key
+    transaction.on_commit(send)
 
 
 @receiver(signals.post_save, sender=models.Expense)

@@ -35,6 +35,43 @@ class User(AbstractUser):
             return True
         return self.email_verified
 
+    def delete_account(self):
+        """What "delete my account" does. Someone who never took part in an
+        expense is deleted outright. Anyone else is anonymised instead: their
+        payments and shares are part of other members' balances, so the row
+        stays (expenses and splits PROTECT it) but nothing personal is left on
+        it and it can never sign in again."""
+        from django.db import transaction
+        from rest_framework.authtoken.models import Token
+
+        with transaction.atomic():
+            if not (self.paid_expenses.exists() or self.expense_splits.exists()):  # type: ignore
+                self.delete()
+                return
+
+            # Unique, so it can't collide with a real signup or another
+            # deleted account, and recognisable as deleted in the admin.
+            self.username = f"deleted-{self.id.hex}"
+            self.email = ""
+            self.first_name = ""
+            self.last_name = ""
+            # The profile picture signals delete the old file on commit.
+            self.profile_picture = None
+            self.set_unusable_password()
+            self.is_active = False
+            self.is_staff = False
+            self.is_superuser = False
+            self.email_verified = False
+            self.push_notifications_enabled = False
+            self.save()
+
+            Token.objects.filter(user=self).delete()
+            self.push_tokens.all().delete()  # type: ignore
+            self.email_verification_tokens.all().delete()  # type: ignore
+            self.password_reset_tokens.all().delete()  # type: ignore
+            # Leaves every board. Their splits stay, so balances still add up.
+            self.habit_boards.all().delete()  # type: ignore
+
     def balance_in_board(self, board):
         paid = self.paid_expenses.filter(board=board).aggregate(total=models.Sum("amount"))["total"] or Decimal("0")  # type: ignore
         owed = (
@@ -228,8 +265,10 @@ class ExpenseSplitType(models.TextChoices):
 class ExpenseSplit(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     expense = models.ForeignKey("Expense", on_delete=models.CASCADE, related_name="splits")
+    # PROTECT, not CASCADE: deleting someone's splits leaves the expenses they
+    # were part of short, which silently skews everyone else's balance.
     user = models.ForeignKey(
-        get_user_model(), on_delete=models.CASCADE, related_name="expense_splits"
+        get_user_model(), on_delete=models.PROTECT, related_name="expense_splits"
     )
     share_amount = models.DecimalField(max_digits=10, decimal_places=2)
     percentage = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
@@ -250,8 +289,10 @@ class ExpenseSplit(models.Model):
 class Expense(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     board = models.ForeignKey(Board, on_delete=models.CASCADE, related_name="expenses")
+    # PROTECT, not CASCADE: deleting a user would otherwise take every expense
+    # they paid for off their boards, for everyone.
     payer = models.ForeignKey(
-        get_user_model(), on_delete=models.CASCADE, related_name="paid_expenses"
+        get_user_model(), on_delete=models.PROTECT, related_name="paid_expenses"
     )
     created_by = models.ForeignKey(
         get_user_model(),

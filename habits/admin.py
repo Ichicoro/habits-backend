@@ -41,6 +41,20 @@ class UserModelAdmin(admin.ModelAdmin):
     ordering = ("-date_joined",)
     inlines = [BoardUserInline]
 
+    # Deleting goes through User.delete_account, like the app's button:
+    # users who took part in expenses are anonymised rather than deleted,
+    # since their expenses and splits protect the row.
+    def get_deleted_objects(self, objs, request):
+        deleted, model_count, perms_needed, _protected = super().get_deleted_objects(objs, request)
+        return deleted, model_count, perms_needed, []
+
+    def delete_model(self, request, obj):
+        obj.delete_account()
+
+    def delete_queryset(self, request, queryset):
+        for user in queryset:
+            user.delete_account()
+
 
 class BoardModelAdmin(admin.ModelAdmin):
     list_display = ("id", "name", "description", "created_by", "created_at", "updated_at")

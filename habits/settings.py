@@ -144,7 +144,11 @@ if REDIS_URL:
             # habits.realtime for why), so a hung Redis must not be able to
             # stall a write indefinitely - bound it rather than block.
             "CONFIG": {
-                "hosts": [REDIS_URL],
+                # Extra keys go straight to redis-py's connection pool. Without
+                # them an unreachable Redis held every write for seconds per
+                # broadcast, long enough for the app's 30s timeout to cut
+                # expense edits off halfway.
+                "hosts": [{"address": REDIS_URL, "socket_connect_timeout": 1, "socket_timeout": 1}],
                 "symmetric_encryption_keys": None,
                 "expiry": 10,
             },

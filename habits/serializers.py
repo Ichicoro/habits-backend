@@ -428,11 +428,43 @@ class ExpenseCreateUpdateSerializer(serializers.ModelSerializer):
 
     def update(self, instance: models.Expense, validated_data):
         splits_data = validated_data.pop("splits", None)
-        # Update the expense fields (but not splits yet)
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        instance.save()
-        # Now handle splits if provided
-        if splits_data is not None:
-            self.create_from_splits_data(instance, splits_data)
+        # Rebuilding splits is delete-all-then-recreate, so it has to be all or
+        # nothing: a validation error raised after the delete, or a request cut
+        # off halfway (this happened while Redis was down and every write
+        # stalled on a broadcast), would otherwise commit an expense with some
+        # or none of its splits, and board balances stop summing to zero.
+        with transaction.atomic():
+            # Two saves of the same expense (a double tap, two members editing)
+            # would interleave their deletes and recreates; take them in turn.
+            models.Expense.objects.select_for_update().filter(pk=instance.pk).first()
+            old_amount, old_split_type = instance.amount, instance.split_type
+            for attr, value in validated_data.items():
+                setattr(instance, attr, value)
+            instance.save()
+            # Shares are stored as amounts, so a new total (or split type)
+            # makes the old ones wrong even when nobody sent new splits.
+            if splits_data is None and (
+                instance.amount != old_amount or instance.split_type != old_split_type
+            ):
+                splits_data = self.splits_data_from_existing(instance)
+            if splits_data is not None:
+                self.create_from_splits_data(instance, splits_data)
         return instance
+
+    def splits_data_from_existing(self, expense):
+        """The current splits as input for rebuilding them: the same people,
+        and for percentage splits the same percentages. Hand-typed amounts
+        can't be carried over to a new total, so those must be sent."""
+        existing = list(expense.splits.select_related("user"))
+        if expense.split_type == models.ExpenseSplitType.EQUAL:
+            # No splits at all falls back to the whole board.
+            return [{"user": s.user} for s in existing]
+        if (
+            expense.split_type == models.ExpenseSplitType.PERCENTAGE
+            and existing
+            and all(s.percentage is not None for s in existing)
+        ):
+            return [{"user": s.user, "percentage": s.percentage} for s in existing]
+        raise serializers.ValidationError(
+            {"splits": "Send the splits when changing the amount or split type of this expense."}
+        )

@@ -7,9 +7,9 @@ daphne==4.2.3
 black==25.1.0
 click==8.1.8
 dill==0.3.9
-Django==5.1.7
+Django==5.2.20
 django-cors-headers==4.9.0
-djangorestframework==3.15.2
+djangorestframework==3.16.1
 drf-spectacular==0.29.0
 flake8==7.2.0
 gunicorn==25.0.3

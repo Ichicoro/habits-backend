@@ -1521,6 +1521,15 @@ class ExpenseBroadcastTests(TransactionTestCase):
         broadcast.assert_called_once_with(self.board.id, "expense")
 
 
+
+# The admin renders static tags, and the manifest storage used in production
+# only has entries after collectstatic.
+@override_settings(
+    STORAGES={
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    }
+)
 class DeleteAccountTests(APITestCase):
     """Expenses and splits PROTECT their users, so deleting an account that took
     part in expenses anonymises it instead of failing."""
@@ -1587,21 +1596,30 @@ class DeleteAccountTests(APITestCase):
         self.assertNotEqual(response.status_code, status.HTTP_200_OK)
 
     def test_admin_delete_anonymises(self):
-        # Called directly rather than through the admin's delete page: the test
-        # client copies every rendered template context, which Django 5.1 can't
-        # do on Python 3.14.
-        from django.contrib import admin as django_admin
-        from django.test import RequestFactory
-        from habits.admin import UserModelAdmin
-
         self.add_expense()
-        request = RequestFactory().post("/")
-        request.user = User.objects.create_superuser(username="root", email="root@example.com", password="pw123456789")
-        model_admin = UserModelAdmin(User, django_admin.site)
-
-        *_, protected = model_admin.get_deleted_objects([self.alice], request)
-        self.assertEqual(protected, [], "the admin must not refuse to delete a user with expenses")
         carol = User.objects.create_user(username="carol", email="carol@example.com", password="pw123456789")
-        model_admin.delete_queryset(request, User.objects.filter(pk__in=[self.alice.pk, carol.pk]))
+        root = User.objects.create_superuser(username="root", email="root@example.com", password="pw123456789")
+        self.client.force_login(root)
+
+        # The single delete page must not refuse a user with expenses.
+        url = reverse("admin:habits_user_delete", args=[self.alice.pk])
+        page = self.client.get(url)
+        self.assertEqual(page.status_code, status.HTTP_200_OK)
+        self.assertNotContains(page, "protected")
+        self.assertEqual(self.client.post(url, {"post": "yes"}).status_code, status.HTTP_302_FOUND)
         self.assertFalse(User.objects.get(pk=self.alice.pk).is_active)  # in an expense: anonymised
+
+        # Bulk delete from the list.
+        response = self.client.post(
+            reverse("admin:habits_user_changelist"),
+            {"action": "delete_selected", "_selected_action": [str(carol.pk)], "post": "yes"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
         self.assertFalse(User.objects.filter(pk=carol.pk).exists())  # never was: deleted
+
+    def test_admin_change_page_renders(self):
+        """Django 5.1 crashed rendering this on Python 3.14."""
+        root = User.objects.create_superuser(username="root", email="root@example.com", password="pw123456789")
+        self.client.force_login(root)
+        response = self.client.get(reverse("admin:habits_user_change", args=[self.alice.pk]))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)

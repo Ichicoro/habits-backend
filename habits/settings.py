@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 
 import sentry_sdk
@@ -44,7 +45,10 @@ RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 RESEND_FROM_EMAIL = os.environ.get("RESEND_FROM_EMAIL", "Echoes <noreply@echoes.zelda.sh>")
 
 SENTRY_DSN = os.environ.get("SENTRY_DSN")
-if SENTRY_DSN:
+# Test runs deliberately trigger errors; with a DSN in a local .env they would
+# otherwise be reported to the real project as new issues.
+RUNNING_TESTS = sys.argv[1:2] == ["test"] or "pytest" in sys.modules
+if SENTRY_DSN and not RUNNING_TESTS:
     sentry_sdk.init(
         dsn=SENTRY_DSN,
         integrations=[DjangoIntegration()],
